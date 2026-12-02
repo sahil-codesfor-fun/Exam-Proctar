@@ -1,30 +1,73 @@
 import jwt from 'jsonwebtoken';
-import prisma from '../config/prisma.js';
+import prisma, { withDbRetry } from '../config/prisma.js';
+import { redisClient } from '../config/redis.js';
+
+// Short-lived in-memory user cache (30s) to avoid hammering MySQL on every auto-save/heartbeat
+const userCache = new Map();
+const USER_CACHE_TTL_MS = 30000;
 
 export const protect = async (req, res, next) => {
   let token;
 
   if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+    let decoded;
     try {
       token = req.headers.authorization.split(' ')[1];
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      
-      // 🚨 PRISMA TRANSLATION
-      const user = await prisma.user.findUnique({
-        where: { id: decoded.id },
-        include: { departmentRel: { select: { name: true, code: true } } }
-      });
+      decoded = jwt.verify(token, process.env.JWT_SECRET);
+    } catch (jwtErr) {
+      return res.status(401).json({ message: 'Not authorized, token failed' });
+    }
+
+    try {
+      const now = Date.now();
+      const cached = userCache.get(decoded.id);
+      if (cached && now - cached.ts < USER_CACHE_TTL_MS) {
+        if (cached.user.role === 'student' && decoded.sid) {
+          const activeSid = await redisClient.get(`active_session:${decoded.id}`);
+          if (activeSid && activeSid !== decoded.sid) {
+            return res.status(401).json({
+              message: 'You were logged out because your account was signed in from another device.',
+              code: 'SESSION_REPLACED'
+            });
+          }
+        }
+        req.user = cached.user;
+        return next();
+      }
+
+      const user = await withDbRetry(() =>
+        prisma.user.findUnique({
+          where: { id: decoded.id },
+          include: { departmentRel: { select: { name: true, code: true } } }
+        })
+      , 3, 200);
 
       if (!user) {
         return res.status(401).json({ message: 'User not found' });
       }
-      
+
       delete user.password;
+      if (user.role === 'student' && decoded.sid) {
+        const activeSid = await redisClient.get(`active_session:${user.id}`);
+        if (activeSid && activeSid !== decoded.sid) {
+          return res.status(401).json({
+            message: 'You were logged out because your account was signed in from another device.',
+            code: 'SESSION_REPLACED'
+          });
+        }
+        if (!activeSid) {
+          await redisClient.setEx(`active_session:${user.id}`, 30 * 24 * 60 * 60, decoded.sid);
+        }
+      }
+
+      if (userCache.size > 5000) userCache.clear();
+      userCache.set(decoded.id, { user, ts: now });
       req.user = user;
-      
+
       return next();
-    } catch (error) {
-      return res.status(401).json({ message: 'Not authorized, token failed' });
+    } catch (dbErr) {
+      console.error('[AuthMiddleware] Database error during auth:', dbErr.message);
+      return res.status(503).json({ message: 'Database temporarily busy. Please retry.' });
     }
   }
 

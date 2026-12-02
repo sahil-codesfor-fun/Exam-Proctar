@@ -83,6 +83,123 @@ export const runLocalCode = async (language, code, stdin = '', timeout = 5000) =
     }
 };
 
+export const runLocalBatch = async (language, code, inputs = [], timeout = 5000) => {
+    const config = LANGUAGE_CONFIGS[language];
+    if (!config) throw new Error(`Unsupported language: ${language}`);
+
+    await acquireSlot();
+    const sessionId = Date.now() + '-' + Math.random().toString(36).substring(2, 9);
+    const sessionDir = path.join(TEMP_DIR, sessionId);
+    fs.mkdirSync(sessionDir, { recursive: true });
+
+    const fileName = language === 'java' ? 'Main.java' : `solution.${config.extension}`;
+    const filePath = path.join(sessionDir, fileName);
+    const executablePath = path.join(sessionDir, os.platform() === 'win32' ? 'solution.exe' : 'solution');
+
+    try {
+        fs.writeFileSync(filePath, code);
+
+        if (config.isCompiled) {
+            const compileCmd = typeof config.compileCommand === 'function'
+                ? config.compileCommand(filePath, executablePath)
+                : config.compileCommand;
+            try {
+                await execPromise(compileCmd, { timeout: 10000, env: getMinimalEnv() });
+            } catch (err) {
+                return inputs.map(() => ({
+                    success: false,
+                    errorType: 'Compilation Error',
+                    stderr: err.stderr || err.message,
+                    runtime: 0,
+                    memory: 0
+                }));
+            }
+        }
+
+        const runCmd = typeof config.command === 'function' ? config.command(executablePath || sessionDir) : config.command;
+        const runArgs = config.args(sessionDir, fileName);
+        const MAX_OUTPUT_BYTES = 64 * 1024;
+        const killProcessTree = (child) => {
+            if (!child || !child.pid) return;
+            try {
+                if (os.platform() === 'win32') exec(`taskkill /pid ${child.pid} /T /F`, () => {});
+                else child.kill('SIGKILL');
+            } catch (e) {
+                try { child.kill(); } catch (_) {}
+            }
+        };
+
+        const results = [];
+        for (const stdin of inputs) {
+            const r = await new Promise((resolve) => {
+                const start = Date.now();
+                const child = spawn(runCmd, runArgs, {
+                    cwd: sessionDir,
+                    shell: os.platform() === 'win32',
+                    env: getMinimalEnv()
+                });
+                let stdout = '';
+                let stderr = '';
+                let killedByTimeout = false;
+                let outputExceeded = false;
+
+                const timer = setTimeout(() => {
+                    killedByTimeout = true;
+                    killProcessTree(child);
+                }, Math.min(Math.max(1000, timeout), 15000));
+
+                if (stdin) child.stdin.write(String(stdin).slice(0, 100000));
+                child.stdin.end();
+
+                child.stdout.on('data', (data) => {
+                    if (stdout.length < MAX_OUTPUT_BYTES) stdout += data.toString();
+                    else if (!outputExceeded) {
+                        outputExceeded = true;
+                        stdout += '\n[Output truncated: exceeded 64KB limit]';
+                        killProcessTree(child);
+                    }
+                });
+                child.stderr.on('data', (data) => {
+                    if (stderr.length < MAX_OUTPUT_BYTES) stderr += data.toString();
+                });
+                child.on('error', (err) => {
+                    clearTimeout(timer);
+                    killProcessTree(child);
+                    resolve({ success: false, errorType: 'Runtime Error', stderr: err.message, runtime: Date.now() - start, memory: 0 });
+                });
+                child.on('close', (exitCode) => {
+                    clearTimeout(timer);
+                    const runtime = Date.now() - start;
+                    if (killedByTimeout) {
+                        resolve({ success: false, errorType: 'Time Limit Exceeded', stderr: 'Execution timed out', runtime, memory: 0 });
+                    } else if (exitCode !== 0) {
+                        resolve({ success: false, errorType: 'Runtime Error', stderr: stderr || `Exit code ${exitCode}`, runtime, memory: 0 });
+                    } else {
+                        resolve({ success: true, output: stdout, runtime, memory: 0 });
+                    }
+                });
+            });
+            results.push(r);
+        }
+        return results;
+    } catch (err) {
+        return inputs.map(() => ({
+            success: false,
+            errorType: 'Internal Server Error',
+            stderr: err.message,
+            runtime: 0,
+            memory: 0
+        }));
+    } finally {
+        releaseSlot();
+        setTimeout(() => {
+            try {
+                if (fs.existsSync(sessionDir)) fs.rmSync(sessionDir, { recursive: true, force: true });
+            } catch (_) {}
+        }, 1000);
+    }
+};
+
 export const getMinimalEnv = (customTemp = '') => ({
     PATH: process.env.PATH || '',
     SystemRoot: process.env.SystemRoot || '',

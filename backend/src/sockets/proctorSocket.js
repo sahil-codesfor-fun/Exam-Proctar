@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import prisma from '../config/prisma.js';
+import { redisClient } from '../config/redis.js';
 
 let globalIO;
 
@@ -34,7 +35,15 @@ export const setupProctorSockets = (io) => {
         return next(new Error('Authentication error: User not found'));
       }
 
+      if (user.role === 'student' && decoded.sid) {
+        const activeSid = await redisClient.get(`active_session:${user.id}`);
+        if (activeSid && activeSid !== decoded.sid) {
+          return next(new Error('Authentication error: Session replaced by another login'));
+        }
+      }
+
       socket.user = user;
+      socket.sid = decoded.sid;
       next();
     } catch (err) {
       return next(new Error('Authentication error: Invalid or expired token'));
@@ -42,6 +51,8 @@ export const setupProctorSockets = (io) => {
   });
 
   io.on('connection', (socket) => {
+    socket.join(`user_${socket.user.id}`);
+
     socket.on('join_dashboard', () => {
       if (socket.user.role === 'student') {
         socket.join('students_global');
@@ -225,7 +236,7 @@ export const setupProctorSockets = (io) => {
       });
     });
 
-    socket.on('force_submit_student', async ({ studentId, reason }) => {
+    socket.on('force_submit_student', async ({ examId, studentId, reason }) => {
       // Strictly restrict force submit to authorized faculty / admin
       const isStaff = ['teacher', 'faculty', 'admin', 'superadmin'].includes(socket.user.role);
       if (!isStaff) {
@@ -236,10 +247,36 @@ export const setupProctorSockets = (io) => {
       if (!studentId) return;
       const cleanReason = String(reason || 'Disqualified by proctor').slice(0, 200);
 
+      // Persist force_submitted status & 0 score directly in DB so student cannot resume on refresh
+      if (examId) {
+        try {
+          await prisma.submission.updateMany({
+            where: { examId, studentId, status: 'in_progress' },
+            data: {
+              status: 'force_submitted',
+              totalScore: 0,
+              percentage: 0,
+              submittedAt: new Date()
+            }
+          });
+        } catch (dbErr) {
+          console.error('Failed to persist force_submitted in DB:', dbErr.message);
+        }
+      }
+
       io.to(`student_${studentId}`).emit('force_submit', { 
         reason: cleanReason,
         proctorName: socket.user.name 
       });
+
+      if (examId && activeSessions.has(examId)) {
+        const sessions = activeSessions.get(examId);
+        sessions.delete(studentId);
+        io.to(`faculty_${examId}`).emit('student_left', {
+          studentId,
+          activeCount: sessions.size
+        });
+      }
 
       // Audit log the forced termination
       try {

@@ -1,9 +1,11 @@
 import prisma, { withDbRetry } from '../config/prisma.js';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
+import crypto from 'crypto';
+import { redisClient } from '../config/redis.js';
 
-const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '30d' });
+const generateToken = (id, sid) => {
+  return jwt.sign({ id, sid }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN || '30d' });
 };
 
 export const registerUser = async (req, res) => {
@@ -44,6 +46,8 @@ export const registerUser = async (req, res) => {
     };
 
     const user = await withDbRetry(() => prisma.user.create({ data: newUserData }));
+    const sid = crypto.randomUUID();
+    await redisClient.setEx(`active_session:${user.id}`, 30 * 24 * 60 * 60, sid);
 
     res.status(201).json({
       success: true,
@@ -52,7 +56,7 @@ export const registerUser = async (req, res) => {
       email: user.email,
       role: user.role,
       studentId: user.studentId,
-      token: generateToken(user.id),
+      token: generateToken(user.id, sid),
     });
   } catch (error) {
     console.error('Registration error:', error);
@@ -125,6 +129,18 @@ export const loginUser = async (req, res) => {
         }
       }).catch(err => console.warn('Non-fatal: loginHistory create failed:', err.message));
 
+      const sid = crypto.randomUUID();
+      if (user.role === 'student') {
+        await redisClient.setEx(`active_session:${user.id}`, 30 * 24 * 60 * 60, sid);
+        try {
+          const { getIO } = await import('../sockets/proctorSocket.js');
+          getIO().to(`user_${user.id}`).emit('force_logout', {
+            sid,
+            reason: 'You have been logged out because your account was signed in from another device or browser.'
+          });
+        } catch (_) {}
+      }
+
       res.json({
         success: true,
         _id: user.id,
@@ -135,7 +151,7 @@ export const loginUser = async (req, res) => {
         facultyId: user.facultyId,
         departmentRel: user.departmentRel,
         passwordResetRequired: user.passwordResetRequired,
-        token: generateToken(user.id),
+        token: generateToken(user.id, sid),
       });
     } else {
       res.status(401).json({ success: false, message: 'Invalid credentials. Password is incorrect.' });

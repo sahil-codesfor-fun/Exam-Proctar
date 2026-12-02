@@ -153,8 +153,20 @@ export const LiveExamPage = () => {
       try {
         const res = await api.get(`/exams/${examId}/live-status`);
         const status = res.data?.data?.status || res.data?.status;
+        const subStatus = res.data?.data?.submissionStatus;
+        if (subStatus === 'force_submitted') {
+          submittedRef.current = true;
+          document.exitFullscreen?.().catch(() => { });
+          setPhase('restricted');
+          setError('Your session was terminated by the Proctor.');
+          return;
+        }
+        if (subStatus === 'submitted' || subStatus === 'auto_submitted') {
+          redirectToSubmittedScreen();
+          return;
+        }
         if (status === 'ended' || status === 'draft') {
-          doSubmit(true, 'The proctor has closed this exam.');
+          doSubmit(true, 'The exam has been closed.');
         }
       } catch (err) {
         if (err.response?.status === 404) {
@@ -207,7 +219,6 @@ export const LiveExamPage = () => {
       e.preventDefault();
       const type = e.type.toUpperCase();
       showToast(`${type} is strictly disabled during this exam.`, 'error');
-      proctoring.logViolation(`${type}_ATTEMPT`, 'medium', `Student attempted to ${e.type} content.`);
     };
 
     const blockShortcuts = (e) => {
@@ -215,15 +226,11 @@ export const LiveExamPage = () => {
       const ctrl = e.ctrlKey || e.metaKey;
       if (ctrl && (['c', 'v', 'x', 'a'].includes(key))) {
         e.preventDefault();
-        e.stopPropagation();
         showToast('Shortcuts (Copy/Paste/Select-All) are disabled.', 'error');
-        proctoring.logViolation('shortcut_attempt', 'medium', `Attempted Ctrl+${key.toUpperCase()}`);
       }
       if (ctrl && e.shiftKey && key === 'v') {
         e.preventDefault();
-        e.stopPropagation();
         showToast('Paste shortcut is disabled.', 'error');
-        proctoring.logViolation('shortcut_attempt', 'medium', 'Attempted Ctrl+Shift+V');
       }
     };
 
@@ -246,7 +253,7 @@ export const LiveExamPage = () => {
       window.removeEventListener('dragover', blockAction);
       window.removeEventListener('drop', blockAction);
     };
-  }, [phase, proctoring]);
+  }, [phase]);
 
   useEffect(() => {
     if (initFiredRef.current) return;
@@ -256,13 +263,6 @@ export const LiveExamPage = () => {
       try {
         const examRes = await api.get(`/exams/${examId}`);
         let e = examRes.data.data;
-
-        if (e.status !== 'active' && e.startTime && new Date(e.startTime) <= new Date()) {
-          try {
-            await api.patch(`/exams/${examId}/status`, { status: 'active' });
-            e.status = 'active';
-          } catch (patchErr) { }
-        }
 
         const subRes = await api.post(`/submissions/start/${examId}`);
         const s = subRes.data.data;
@@ -329,7 +329,11 @@ export const LiveExamPage = () => {
         setSubmission(s);
 
         const socket = connectSocket();
-        socket.emit('join_exam', { examId, studentId: user?._id || user?.id, studentName: user?.name });
+        const joinPayload = { examId, studentId: user?._id || user?.id, studentName: user?.name };
+        socket.emit('join_exam', joinPayload);
+        socket.on('connect', () => {
+          socket.emit('join_exam', joinPayload);
+        });
 
         socket.on('force_submit', (data) => {
           performForceSubmit(data.reason);
@@ -360,6 +364,7 @@ export const LiveExamPage = () => {
     return () => {
       const socket = getSocket();
       if (socket) {
+        socket.off('connect');
         socket.off('force_submit');
         socket.off('exam_deleted');
         socket.off('exam_status_changed');
@@ -389,27 +394,50 @@ export const LiveExamPage = () => {
 
   const debouncedAnswers = useDebounce(answers, 2000);
 
+  const isAlreadySubmittedError = (err) => {
+    const data = err?.response?.data;
+    const msg = (data?.message || '').toLowerCase();
+    return Boolean(data?.alreadySubmitted || msg.includes('already submitted') || msg.includes('cannot modify a submitted exam'));
+  };
+
+  const redirectToSubmittedScreen = useCallback(() => {
+    submittedRef.current = true;
+    setSubmitting(false);
+    document.exitFullscreen?.().catch(() => { });
+    setPhase('submitted');
+  }, []);
+
   useEffect(() => {
     if (phase !== 'exam' || !submission) return;
     const submissionId = submission._id || submission.id;
     if (debouncedAnswers && debouncedAnswers.length > 0) {
       api.put(`/submissions/${submissionId}/save`, { answers: debouncedAnswers }).catch((err) => {
+        if (isAlreadySubmittedError(err)) {
+          redirectToSubmittedScreen();
+          return;
+        }
         showToast('Auto-save failed: ' + (err.response?.data?.message || err.message), 'error');
       });
     }
-  }, [phase, debouncedAnswers, submission]);
+  }, [phase, debouncedAnswers, submission, redirectToSubmittedScreen]);
 
   // 🚀 NEW: Imperative Flush / Emergency Save logic
   const forceSaveAllAnswers = async () => {
     const sub = submissionRef.current || submission;
-    if (!sub) return;
+    if (!sub) return false;
 
     setIsForceSaving(true);
     try {
       const submissionId = sub._id || sub.id;
       await api.put(`/submissions/${submissionId}/save`, { answers: answersRef.current });
+      return true;
     } catch (error) {
+      if (isAlreadySubmittedError(error)) {
+        redirectToSubmittedScreen();
+        return 'already_submitted';
+      }
       console.error("Emergency save failed", error);
+      return false;
     } finally {
       setIsForceSaving(false);
     }
@@ -524,8 +552,10 @@ export const LiveExamPage = () => {
 
   const doSubmit = async (auto = false, reason = '') => {
     if (submittedRef.current) return;
+    if (auto) submittedRef.current = true;
 
-    await forceSaveAllAnswers(); // 🚀 NEW: Ensures the final keystrokes are flushed before asking for confirmation
+    const saveStatus = await forceSaveAllAnswers(); // 🚀 NEW: Ensures the final keystrokes are flushed before asking for confirmation
+    if (saveStatus === 'already_submitted') return;
 
     if (!auto) {
       showConfirm('Are you sure you want to submit this exam? This action cannot be undone.', () => {
@@ -541,11 +571,13 @@ export const LiveExamPage = () => {
     setSubmitting(true);
     const submissionId = submissionRef.current?._id || submissionRef.current?.id || submission?._id || submission?.id;
     try {
-      await api.put(`/submissions/${submissionId}/save`, { answers: answersRef.current || answers });
       await api.put(`/submissions/${submissionId}/submit`, { answers: answersRef.current || answers, autoSubmit: auto, reason });
-      document.exitFullscreen?.().catch(() => { });
-      setPhase('submitted');
+      redirectToSubmittedScreen();
     } catch (err) {
+      if (isAlreadySubmittedError(err)) {
+        redirectToSubmittedScreen();
+        return;
+      }
       showToast('Submit failed: ' + (err.response?.data?.message || err.message), 'error');
       submittedRef.current = false;
       setSubmitting(false);
@@ -557,7 +589,7 @@ export const LiveExamPage = () => {
     const q = exam?.questions?.[currentQ];
     if (q && (q.type === 'coding' || q.type === 'Programming')) {
       const qIdSafe = q._id || q.id;
-      const curAns = answers[currentQ];
+      const curAns = answersRef.current.find(a => a.questionId === qIdSafe);
       if (curAns && (!curAns.code || curAns.code.trim() === '')) {
         const lang = curAns.language || 'python';
         updateAnswer(qIdSafe, 'code', EXAM_TEMPLATES[lang] || '');
@@ -685,7 +717,7 @@ export const LiveExamPage = () => {
     const maxV = exam?.proctoring?.maxViolations || exam?.proctoringRules?.maxViolations || 3;
     const penaltyThreshold = Math.floor(maxV / 2);
 
-    if (vCount > penaltyThreshold && vCount > lastPenalizedRef.current && phase === 'exam') {
+    if (vCount > penaltyThreshold && lastPenalizedRef.current === 0 && phase === 'exam') {
       lastPenalizedRef.current = vCount;
       setTimeLeft(prev => Math.max(0, Math.floor(prev * 0.75)));
     }
@@ -1007,17 +1039,17 @@ export const LiveExamPage = () => {
 
               ) : q.type === 'coding' ? (
                 <div className="flex-1 flex overflow-hidden">
-                  <div className="w-2/5 border-r border-gray-800 overflow-y-auto p-6 bg-gray-900/30">
+                  <div className="w-2/5 min-w-0 border-r border-gray-800 overflow-y-auto p-6 bg-gray-900/30">
                     <div className="flex items-center gap-3 mb-3">
                       <span className="bg-blue-500/20 text-blue-400 text-xs font-bold px-3 py-1 rounded-lg">Q{currentQ + 1}</span>
                       <span className="bg-emerald-500/20 text-emerald-400 text-xs font-bold px-3 py-1 rounded-lg">{q.points} pts</span>
                       <span className="bg-orange-500/20 text-orange-400 text-xs font-bold px-3 py-1 rounded-lg">Coding</span>
                     </div>
-                    <h2 className="text-xl font-bold mb-3">{q.title}</h2>
-                    <p className="text-gray-400 whitespace-pre-wrap mb-6 leading-relaxed">{q.description}</p>
+                    <h2 className="text-xl font-bold mb-3 break-words">{q.title}</h2>
+                    <p className="text-gray-400 whitespace-pre-wrap break-words mb-6 leading-relaxed">{q.description}</p>
                     {q.constraints && (
                       <div className="mb-4"><h4 className="text-sm font-bold text-white mb-2">Constraints</h4>
-                        <pre className="bg-gray-800 border border-gray-700 p-3 rounded-lg text-blue-300 font-mono text-sm">{q.constraints}</pre>
+                        <pre className="bg-gray-800 border border-gray-700 p-3 rounded-lg text-blue-300 font-mono text-sm whitespace-pre-wrap break-words overflow-x-auto">{q.constraints}</pre>
                       </div>
                     )}
                     {q.testCases?.filter(tc => !tc.isHidden).length > 0 && (
@@ -1026,8 +1058,8 @@ export const LiveExamPage = () => {
                           <div key={i} className="bg-gray-800 border border-gray-700 rounded-lg overflow-hidden mb-3">
                             <div className="bg-gray-900 px-3 py-1.5 text-xs font-bold text-gray-400 border-b border-gray-700">Example {i + 1}</div>
                             <div className="p-3 grid grid-cols-2 gap-4 text-sm">
-                              <div><div className="text-[10px] text-gray-500 uppercase mb-1">Input</div><pre className="font-mono text-gray-300">{tc.input}</pre></div>
-                              <div><div className="text-[10px] text-gray-500 uppercase mb-1">Output</div><pre className="font-mono text-gray-300">{tc.expectedOutput}</pre></div>
+                              <div className="min-w-0"><div className="text-[10px] text-gray-500 uppercase mb-1">Input</div><pre className="font-mono text-gray-300 whitespace-pre-wrap break-words overflow-x-auto">{tc.input}</pre></div>
+                              <div className="min-w-0"><div className="text-[10px] text-gray-500 uppercase mb-1">Output</div><pre className="font-mono text-gray-300 whitespace-pre-wrap break-words overflow-x-auto">{tc.expectedOutput}</pre></div>
                             </div>
                           </div>
                         ))}
@@ -1035,18 +1067,25 @@ export const LiveExamPage = () => {
                     )}
                   </div>
 
-                  <div className="flex-1 flex flex-col overflow-hidden bg-[#1e1e1e]">
+                  <div className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#1e1e1e]">
                     <div className="flex items-center gap-2 px-4 py-2 bg-gray-900 border-b border-gray-800 flex-shrink-0">
                       <select 
                         value={ans.language || 'python'} 
                         onChange={e => {
                           const newLang = e.target.value;
-                          const currentCode = ans.code || '';
-                          const isBoilerplate = !currentCode.trim() || Object.values(EXAM_TEMPLATES).some(t => t.trim() === currentCode.trim());
-                          updateAnswer(qIdSafe, 'language', newLang);
-                          if (isBoilerplate) {
-                            updateAnswer(qIdSafe, 'code', EXAM_TEMPLATES[newLang] || '');
-                          }
+                          setAnswers(prev => prev.map(a => {
+                            if (a.questionId !== qIdSafe) return a;
+                            const oldLang = a.language || 'python';
+                            const currentCode = a.code || '';
+                            const codeByLang = { ...(a.codeByLang || {}), [oldLang]: currentCode };
+                            const normalized = currentCode.replace(/\r\n/g, '\n').trim();
+                            const isBoilerplate = !normalized || Object.values(EXAM_TEMPLATES).some(t => t.replace(/\r\n/g, '\n').trim() === normalized);
+                            const savedForNewLang = codeByLang[newLang];
+                            const nextCode = (savedForNewLang !== undefined && savedForNewLang.trim() !== '')
+                              ? savedForNewLang
+                              : (isBoilerplate || !savedForNewLang ? (EXAM_TEMPLATES[newLang] || '') : currentCode);
+                            return { ...a, language: newLang, code: nextCode, codeByLang };
+                          }));
                         }}
                         className="bg-gray-800 text-white text-sm border border-gray-700 rounded-lg px-3 py-1.5 outline-none cursor-pointer font-semibold">
                         {LANGS.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}

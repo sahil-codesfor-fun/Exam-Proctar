@@ -1,5 +1,5 @@
 import prisma, { withDbRetry } from '../config/prisma.js';
-import { runCode, TEMPLATES } from './compilerController.js';
+import { runCodeBatch, TEMPLATES } from './compilerController.js';
 import { isSectionAllowed, isCourseAllowed } from './examController.js';
 
 function shuffleArray(array) {
@@ -15,34 +15,38 @@ export const startSubmission = async (req, res) => {
   try {
     const { examId } = req.params;
     
-    const exam = await prisma.exam.findUnique({ 
-      where: { id: examId },
-      select: {
-        id: true,
-        status: true,
-        course: true,
-        targetSection: true,
-        schedule: true,
-        settings: true,
-        questions: {
-          select: {
-            id: true,
-            type: true,
-            points: true,
-            options: { select: { id: true, text: true } },
-            matchingPairs: { select: { id: true, leftItem: true, rightItem: true } }
+    const exam = await withDbRetry(() =>
+      prisma.exam.findUnique({ 
+        where: { id: examId },
+        select: {
+          id: true,
+          status: true,
+          course: true,
+          targetSection: true,
+          schedule: true,
+          settings: true,
+          questions: {
+            select: {
+              id: true,
+              type: true,
+              points: true,
+              options: { select: { id: true, text: true } },
+              matchingPairs: { select: { id: true, leftItem: true, rightItem: true } }
+            }
           }
         }
-      }
-    });
+      })
+    );
 
     if (!exam) return res.status(404).json({ success: false, message: 'Exam not found' });
 
     if (req.user.role === 'student') {
-      const student = await prisma.user.findUnique({
-        where: { id: req.user.id },
-        select: { course: true, section: true }
-      });
+      const student = await withDbRetry(() =>
+        prisma.user.findUnique({
+          where: { id: req.user.id },
+          select: { course: true, section: true }
+        })
+      );
       if (!isCourseAllowed(exam.course, student?.course)) {
         return res.status(403).json({ success: false, message: `Access Denied: This exam is only scheduled for ${exam.course || 'another course'}.` });
       }
@@ -53,18 +57,20 @@ export const startSubmission = async (req, res) => {
 
     const now = new Date();
     
-    const rescheduleTicket = await prisma.missedExamTicket.findFirst({
-      where: {
-        examId: examId,
-        studentId: req.user.id,
-        isRescheduled: true,
-        status: 'approved'
-      },
-      select: {
-        rescheduledStartTime: true,
-        rescheduledEndTime: true
-      }
-    });
+    const rescheduleTicket = await withDbRetry(() =>
+      prisma.missedExamTicket.findFirst({
+        where: {
+          examId: examId,
+          studentId: req.user.id,
+          isRescheduled: true,
+          status: 'approved'
+        },
+        select: {
+          rescheduledStartTime: true,
+          rescheduledEndTime: true
+        }
+      })
+    );
 
     let hasRescheduledAccess = false;
     if (rescheduleTicket && rescheduleTicket.rescheduledStartTime && rescheduleTicket.rescheduledEndTime) {
@@ -91,8 +97,8 @@ export const startSubmission = async (req, res) => {
       }
     }
 
-    let sub = await prisma.submission.findFirst({ where: { examId: examId, studentId: req.user.id } });
-    if (sub && (sub.status === 'submitted' || sub.status === 'auto_submitted')) return res.status(400).json({ success: false, message: 'Exam already submitted' });
+    let sub = await withDbRetry(() => prisma.submission.findFirst({ where: { examId: examId, studentId: req.user.id } }));
+    if (sub && (sub.status === 'submitted' || sub.status === 'auto_submitted')) return res.status(400).json({ success: false, message: 'Exam already submitted', alreadySubmitted: true });
     if (sub && sub.status === 'force_submitted') return res.status(403).json({ success: false, message: 'You have been disqualified and locked out by the proctor.' });
 
     let resumed = false;
@@ -164,11 +170,18 @@ export const startSubmission = async (req, res) => {
 
       const dynamicMaxScore = pool.reduce((acc, q) => acc + (Number(q.points) || 10), 0);
 
-      sub = await prisma.submission.create({
-        data: {
-          examId: examId, studentId: req.user.id, answers: answers, 
-          maxScore: dynamicMaxScore,
+      sub = await withDbRetry(async () => {
+        const existingSub = await prisma.submission.findFirst({ where: { examId: examId, studentId: req.user.id } });
+        if (existingSub) {
+          resumed = true;
+          return existingSub;
         }
+        return prisma.submission.create({
+          data: {
+            examId: examId, studentId: req.user.id, answers: answers, 
+            maxScore: dynamicMaxScore,
+          }
+        });
       });
     }
 
@@ -205,6 +218,7 @@ export const saveAnswers = async (req, res) => {
         where: { id: req.params.id },
         select: { 
           id: true, 
+          examId: true,
           studentId: true, 
           status: true,
           createdAt: true,
@@ -215,18 +229,25 @@ export const saveAnswers = async (req, res) => {
       if (sub.studentId !== req.user.id) return res.status(403).json({ success: false, message: 'Not authorized' });
       
       if (['submitted', 'auto_submitted', 'force_submitted'].includes(sub.status)) {
-        return res.status(400).json({ success: false, message: 'Cannot modify a submitted exam' });
+        return res.status(400).json({ success: false, message: 'Cannot modify a submitted exam', alreadySubmitted: true });
       }
 
       // 120s grace period for network latency before strict deadline enforcement
       const durationMins = sub.exam?.schedule?.durationMinutes || 60;
-      const deadlineMs = new Date(sub.createdAt).getTime() + (durationMins * 60 * 1000) + 120000;
+      let deadlineMs = new Date(sub.createdAt).getTime() + (durationMins * 60 * 1000) + 120000;
+      if (sub.exam?.schedule?.endDate) {
+        const schedEndMs = new Date(sub.exam.schedule.endDate).getTime() + 120000;
+        deadlineMs = Math.max(deadlineMs, schedEndMs);
+      }
       if (Date.now() > deadlineMs) {
-        await prisma.submission.update({
-          where: { id: req.params.id },
-          data: { status: 'auto_submitted', submittedAt: new Date() }
+        const rescheduleTicket = await prisma.missedExamTicket.findFirst({
+          where: { examId: sub.examId, studentId: req.user.id, isRescheduled: true, status: 'approved' },
+          select: { rescheduledEndTime: true }
         });
-        return res.status(400).json({ success: false, message: 'Exam deadline has expired. Exam auto-submitted.', expired: true });
+        const resEndMs = rescheduleTicket?.rescheduledEndTime ? new Date(rescheduleTicket.rescheduledEndTime).getTime() + 120000 : 0;
+        if (Date.now() > Math.max(deadlineMs, resEndMs)) {
+          return res.status(400).json({ success: false, message: 'Exam deadline has expired.', expired: true });
+        }
       }
 
       // Sanitize answers so client cannot inject unauthorized scores
@@ -354,24 +375,36 @@ export const submitExam = async (req, res) => {
         }
       } 
       else if (question.type === 'coding' || question.type === 'Programming') {
+        const normalizedCode = (ans.code || '').replace(/\r\n/g, '\n').trim();
+        const isUntouchedBoilerplate = !normalizedCode || Object.values(TEMPLATES).some(t => t.replace(/\r\n/g, '\n').trim() === normalizedCode);
+
         // Automated server-side test case evaluation through compilerQueue
-        if (ans.code && question.testCases && question.testCases.length > 0) {
+        if (!isUntouchedBoilerplate && question.testCases && question.testCases.length > 0) {
           let passedCount = 0;
           let passedHiddenCount = 0;
           const hiddenCases = question.testCases.filter(tc => tc.isHidden);
           const totalHidden = hiddenCases.length;
           const totalCases = question.testCases.length;
 
-          for (const tc of question.testCases) {
-            try {
-              const r = await runCode(ans.language || 'python', ans.code, tc.input || '', Math.min(question.timeLimitSeconds || 3, 5), 262144, 'normal');
-              if (r.success && (r.output || '').trim() === (tc.expectedOutput || '').trim()) {
+          try {
+            const batchResults = await runCodeBatch(
+              ans.language || 'python',
+              ans.code,
+              question.testCases.map(tc => tc.input || ''),
+              Math.min(question.timeLimitSeconds || 3, 5),
+              262144,
+              'normal'
+            );
+
+            question.testCases.forEach((tc, idx) => {
+              const r = batchResults[idx];
+              if (r?.success && (r.output || '').trim() === (tc.expectedOutput || '').trim()) {
                 passedCount++;
                 if (tc.isHidden) passedHiddenCount++;
               }
-            } catch (err) {
-              // Failed testcase
-            }
+            });
+          } catch (err) {
+            // Failed evaluation
           }
 
           ans.passedTests = passedCount;

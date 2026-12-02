@@ -1,9 +1,20 @@
 import React, { createContext, useState, useEffect, useContext, useCallback, useMemo } from 'react';
 import api from '../services/api';
+import { connectSocket, disconnectSocket } from '../services/socket';
 
 const AuthContext = createContext();
 
 export const useAuth = () => useContext(AuthContext);
+
+const getTokenSid = (jwtToken) => {
+  try {
+    if (!jwtToken) return null;
+    const payload = JSON.parse(atob(jwtToken.split('.')[1]));
+    return payload?.sid || null;
+  } catch {
+    return null;
+  }
+};
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
@@ -25,6 +36,29 @@ export const AuthProvider = ({ children }) => {
       setLoading(false);
     }
   }, [token]);
+
+  useEffect(() => {
+    if (!token || !user || user.role !== 'student') return;
+    const mySid = getTokenSid(token);
+    const socket = connectSocket();
+
+    const handleForceLogout = (data) => {
+      if (data?.sid && mySid && data.sid === mySid) return;
+      document.exitFullscreen?.().catch(() => {});
+      localStorage.removeItem('token');
+      localStorage.removeItem('role');
+      disconnectSocket();
+      setToken(null);
+      setUser(null);
+      alert(data?.reason || 'You were logged out because your account was signed in from another device.');
+      window.location.href = '/';
+    };
+
+    socket.on('force_logout', handleForceLogout);
+    return () => {
+      socket.off('force_logout', handleForceLogout);
+    };
+  }, [token, user]);
 
   const login = useCallback((userData) => {
     localStorage.setItem('token', userData.token);

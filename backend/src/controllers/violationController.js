@@ -1,63 +1,75 @@
-import prisma from '../config/prisma.js';
+import prisma, { withDbRetry } from '../config/prisma.js';
 
 export const logViolation = async (req, res) => {
   try {
     const { examId, type, severity, details } = req.body;
     
-    const violation = await prisma.violation.create({
-      data: {
-        examId: examId,
-        studentId: req.user.id,
-        type: type,
-        severity: severity || 'medium',
-        details: details || '',
-      }
-    });
-
-    await prisma.submission.updateMany({
-      where: { 
-        examId: examId, 
-        studentId: req.user.id 
-      },
-      data: { 
-        violationCount: { increment: 1 } 
-      }
-    });
-
-    const exam = await prisma.exam.findUnique({
-      where: { id: examId },
-      select: {
-        id: true,
-        settings: {
-          select: {
-            autoTerminateViolations: true,
-            autoSubmit: true
-          }
+    const violation = await withDbRetry(() =>
+      prisma.violation.create({
+        data: {
+          examId: examId,
+          studentId: req.user.id,
+          type: type,
+          severity: severity || 'medium',
+          details: details || '',
         }
-      }
-    });
+      })
+    );
+
+    await withDbRetry(() =>
+      prisma.submission.updateMany({
+        where: { 
+          examId: examId, 
+          studentId: req.user.id,
+          status: 'in_progress'
+        },
+        data: { 
+          violationCount: { increment: 1 } 
+        }
+      })
+    );
+
+    const [exam, activeSub] = await withDbRetry(() =>
+      Promise.all([
+        prisma.exam.findUnique({
+          where: { id: examId },
+          select: {
+            id: true,
+            settings: {
+              select: {
+                autoTerminateViolations: true,
+                autoSubmit: true
+              }
+            }
+          }
+        }),
+        prisma.submission.findFirst({
+          where: { examId, studentId: req.user.id },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, createdAt: true }
+        })
+      ])
+    );
     
     if (exam) {
-      const count = await prisma.violation.count({ 
-        where: { examId: examId, studentId: req.user.id } 
-      });
+      const count = await withDbRetry(() =>
+        prisma.violation.count({ 
+          where: {
+            examId: examId,
+            studentId: req.user.id,
+            ...(activeSub?.createdAt ? { timestamp: { gte: activeSub.createdAt } } : {})
+          }
+        })
+      );
       
       const maxViolations = exam.settings?.autoTerminateViolations || 3;
 
       if (count >= maxViolations) {
-        if (exam.settings?.autoSubmit !== false) {
-          await prisma.submission.updateMany({
-            where: { examId: examId, studentId: req.user.id },
-            data: { 
-              status: 'auto_submitted', 
-            }
-          });
-        }
-
         return res.json({
           success: true, 
           data: violation,
           restricted: true,
+          autoSubmit: exam.settings?.autoSubmit !== false,
           message: `Exam automatically submitted due to excessive violations (${count}/${maxViolations}).`,
         });
       }

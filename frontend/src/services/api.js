@@ -97,6 +97,10 @@ api.interceptors.response.use(
   res => res,
   err => {
     if (err.response?.status === 401) {
+      if (err.response?.data?.code === 'SESSION_REPLACED') {
+        document.exitFullscreen?.().catch(() => {});
+        alert(err.response?.data?.message || 'You were logged out because your account was signed in from another device.');
+      }
       localStorage.removeItem('token');
       localStorage.removeItem('role');
 

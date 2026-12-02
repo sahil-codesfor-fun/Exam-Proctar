@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { getPracticeIO } from '../sockets/practiceSocket.js';
 import dotenv from 'dotenv';
-import { runLocalCode } from '../services/compiler/localCompiler.service.js';
+import { runLocalCode, runLocalBatch } from '../services/compiler/localCompiler.service.js';
 import prisma from '../config/prisma.js';
 import cacheService from '../services/cache.service.js';
 import { compilerQueue } from '../services/compiler/compilerQueue.service.js';
@@ -170,6 +170,24 @@ export async function runCode(language, code, stdin = '', timeSec = 5, memKb = 2
   }, { isJudge0: USE_JUDGE0, priority, timeoutMs: (timeSec + 15) * 1000 });
 }
 
+export async function runCodeBatch(language, code, inputs = [], timeSec = 5, memKb = 262144, priority = 'normal') {
+  if (!USE_JUDGE0 && LANGUAGE_CONFIG[language]) {
+    return compilerQueue.enqueue(async () => {
+      const batchResults = await runLocalBatch(language, code, inputs, timeSec * 1000);
+      return batchResults.map(localResult => ({
+        verdict: localResult.success ? 'accepted' : (localResult.errorType.toLowerCase().replace(/ /g, '_')),
+        output: localResult.output || '',
+        error: localResult.stderr || '',
+        runtime: localResult.runtime || 0,
+        memory: localResult.memory || 0,
+        success: localResult.success
+      }));
+    }, { isJudge0: false, priority, timeoutMs: Math.max(25000, inputs.length * (timeSec + 3) * 1000) });
+  }
+
+  return Promise.all(inputs.map(stdin => runCode(language, code, stdin, timeSec, memKb, priority)));
+}
+
 // ── Controllers ───────────────────────────────────────────────────────────────
 
 export const executeCode = async (req, res) => {
@@ -192,9 +210,18 @@ export const executeCode = async (req, res) => {
       let allPassed = true;
       let runtimeOrCompileErr = null;
 
+      const batchOutputs = await runCodeBatch(
+        language,
+        code,
+        sampleTestCases.map(tc => tc.input || ''),
+        5,
+        262144,
+        'high'
+      );
+
       for (let i = 0; i < sampleTestCases.length; i++) {
         const tc = sampleTestCases[i];
-        const r = await runCode(language, code, tc.input || '', 5, 262144, 'high');
+        const r = batchOutputs[i];
         if (!r.success) {
           runtimeOrCompileErr = r.error || 'Execution failed';
           sampleResults.push({
@@ -301,11 +328,18 @@ export const judgeCode = async (req, res) => {
     let maxRuntime = 0;
     let maxMemory = 0;
 
+    const batchOutputs = await runCodeBatch(
+      language,
+      code,
+      testCases.map(tc => tc.input || ''),
+      timeLimitSec,
+      262144,
+      'normal'
+    );
+
     for (let i = 0; i < testCases.length; i++) {
       const tc = testCases[i];
-      console.log(`[Judge] Running Test Case ${i + 1}...`);
-      
-      const r = await runCode(language, code, tc.input || '', timeLimitSec);
+      const r = batchOutputs[i];
       let v = r.verdict;
       
       if (v === 'accepted') {

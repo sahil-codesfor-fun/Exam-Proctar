@@ -88,7 +88,7 @@ export const getExams = async (req, res) => {
       const cached = await redisClient.get(cacheKey);
       if (cached) return res.json({ success: true, data: JSON.parse(cached) });
     }
-    
+
     let filter = {};
     let student = null;
     let batch = null;
@@ -217,33 +217,33 @@ export const getExam = async (req, res) => {
         subject: { select: { id: true, name: true } },
         questions: isStudent
           ? {
-              select: {
-                id: true,
-                type: true,
-                title: true,
-                description: true,
-                points: true,
-                difficulty: true,
-                topic: true,
-                constraints: true,
-                timeLimitSeconds: true,
-                inputFormat: true,
-                outputFormat: true,
-                sampleInput: true,
-                sampleOutput: true,
-                explanation: true,
-                stubJava: true,
-                stubPython: true,
-                stubC: true,
-                stubCpp: true,
-                options: { select: { id: true, text: true } },
-                testCases: {
-                  where: { isHidden: false },
-                  select: { id: true, input: true, expectedOutput: true, isHidden: true, points: true }
-                },
-                matchingPairs: { select: { id: true, leftItem: true, rightItem: true } }
-              }
+            select: {
+              id: true,
+              type: true,
+              title: true,
+              description: true,
+              points: true,
+              difficulty: true,
+              topic: true,
+              constraints: true,
+              timeLimitSeconds: true,
+              inputFormat: true,
+              outputFormat: true,
+              sampleInput: true,
+              sampleOutput: true,
+              explanation: true,
+              stubJava: true,
+              stubPython: true,
+              stubC: true,
+              stubCpp: true,
+              options: { select: { id: true, text: true } },
+              testCases: {
+                where: { isHidden: false },
+                select: { id: true, input: true, expectedOutput: true, isHidden: true, points: true }
+              },
+              matchingPairs: { select: { id: true, leftItem: true, rightItem: true } }
             }
+          }
           : { include: { options: true, testCases: true, matchingPairs: true } },
         settings: true,
         schedule: true
@@ -420,7 +420,7 @@ export const updateExam = async (req, res) => {
     if (responseData.status === 'published' || responseData.status === 'active') {
       try { const io = getIO(); io.emit('exam_published', responseData); } catch (e) { console.error(e); }
     }
-    
+
     if (isRedisConnected) {
       await redisClient.deletePattern('exam*');
     }
@@ -440,7 +440,7 @@ export const deleteExam = async (req, res) => {
 
     await prisma.exam.delete({ where: { id: req.params.id } });
     try { const io = getIO(); io.emit('exam_deleted', { examId: req.params.id }); } catch (e) { }
-    
+
     if (isRedisConnected) {
       await redisClient.deletePattern('exam*');
     }
@@ -463,7 +463,7 @@ export const updateExamStatus = async (req, res) => {
     const responseData = { ...updatedExam, _id: updatedExam.id };
 
     try { const io = getIO(); io.emit('exam_status_changed', { examId: updatedExam.id, status }); io.emit('exam_published', responseData); } catch (e) { }
-    
+
     if (isRedisConnected) {
       await redisClient.deletePattern('exam*');
     }
@@ -487,11 +487,20 @@ export const getExamLiveStatus = async (req, res) => {
     });
     if (!exam) return res.status(404).json({ success: false, message: 'Exam not found' });
 
+    let submissionStatus = null;
     if (req.user.role === 'student') {
-      const studentData = await prisma.user.findUnique({
-        where: { id: req.user.id },
-        select: { studentId: true, course: true, section: true }
-      });
+      const [studentData, sub] = await Promise.all([
+        prisma.user.findUnique({
+          where: { id: req.user.id },
+          select: { studentId: true, course: true, section: true }
+        }),
+        prisma.submission.findFirst({
+          where: { examId: exam.id, studentId: req.user.id },
+          orderBy: { createdAt: 'desc' },
+          select: { status: true }
+        })
+      ]);
+      submissionStatus = sub?.status || null;
 
       if (!isCourseAllowed(exam.course, studentData?.course)) {
         return res.status(403).json({ success: false, message: `Access Denied: This exam is only scheduled for ${exam.course || 'another course'}.` });
@@ -501,8 +510,8 @@ export const getExamLiveStatus = async (req, res) => {
         return res.status(403).json({ success: false, message: `Access Denied: This exam is only scheduled for Section ${exam.targetSection}. Your registered section is ${studentData?.section || 'unassigned'}.` });
       }
     }
-    res.json({ success: true, data: { status: exam.status } });
+    res.json({ success: true, data: { status: exam.status, submissionStatus } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
-};
+};

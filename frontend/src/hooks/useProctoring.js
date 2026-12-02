@@ -40,7 +40,13 @@ export default function useProctoring({ examId, enabled = false, maxViolations =
     if (!enabled || restricted) return;
 
     // Client-side debounce: ignore identical non-critical violation types within 300ms
+    // Also share a 1000ms cooldown between tab_switch and window_blur so 1 alt-tab/popup isn't counted twice
     const now = Date.now();
+    if (type === 'tab_switch' || type === 'window_blur') {
+      const lastTab = lastViolationTimeMap.current.get('tab_switch') || 0;
+      const lastBlur = lastViolationTimeMap.current.get('window_blur') || 0;
+      if (now - Math.max(lastTab, lastBlur) < 1000) return;
+    }
     const lastTime = lastViolationTimeMap.current.get(type) || 0;
     if (now - lastTime < 300 && !CRITICAL_TYPES.has(type)) return;
     lastViolationTimeMap.current.set(type, now);
