@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef, useCallback, lazy, Suspense } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import api from '../services/api';
+import api, { getServerNow } from '../services/api';
 import { connectSocket, disconnectSocket, getSocket } from '../services/socket';
 import useProctoring from '../hooks/useProctoring';
 import useDebounce from '../hooks/useDebounce';
@@ -133,6 +133,7 @@ export const LiveExamPage = () => {
     examId,
     enabled: ['exam', 'fullscreen'].includes(phase) && proctorReady && !submittedRef.current,
     maxViolations: 99,
+    initialViolationCount: submission?.violationCount || 0,
     onRestricted: handleRestricted,
     onAutoSubmit: handleAutoSubmit,
   });
@@ -184,8 +185,32 @@ export const LiveExamPage = () => {
     window.history.pushState(null, null, window.location.href);
     window.addEventListener('popstate', preventBack);
 
+    let lastUnloadViolationAt = 0;
+
     const handleBeforeUnload = (e) => {
       if ((phaseRef.current === 'exam' || phaseRef.current === 'fullscreen') && !submittedRef.current) {
+        const now = Date.now();
+        if (phaseRef.current === 'exam' && now - lastUnloadViolationAt > 1500) {
+          lastUnloadViolationAt = now;
+          const token = localStorage.getItem('token');
+          const baseUrl = (api.defaults.baseURL || '/api').replace(/\/+$/, '');
+          try {
+            fetch(`${baseUrl}/violations`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { Authorization: `Bearer ${token}` } : {})
+              },
+              body: JSON.stringify({
+                examId,
+                type: 'page_reload',
+                severity: 'critical',
+                details: 'Student attempted page reload / hard refresh (exited fullscreen)'
+              }),
+              keepalive: true
+            }).catch(() => {});
+          } catch (_) {}
+        }
         e.preventDefault();
         e.returnValue = '';
       }
@@ -194,6 +219,7 @@ export const LiveExamPage = () => {
 
     const handleFullscreenChange = async () => {
       if (phaseRef.current === 'exam' && !document.fullscreenElement && !submittedRef.current) {
+        if (Date.now() - lastUnloadViolationAt < 1500) return;
         vCountRef.current += 1;
         const newCount = vCountRef.current;
         proctoringRef.current.logViolation('fullscreen_exit', 'critical', `Student exited fullscreen mode (Total: ${newCount})`);
@@ -224,6 +250,11 @@ export const LiveExamPage = () => {
     const blockShortcuts = (e) => {
       const key = e.key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
+      if (e.key === 'F5' || (ctrl && key === 'r')) {
+        e.preventDefault();
+        showToast('Page reload is disabled during this exam.', 'error');
+        return;
+      }
       if (ctrl && (['c', 'v', 'x', 'a'].includes(key))) {
         e.preventDefault();
         showToast('Shortcuts (Copy/Paste/Select-All) are disabled.', 'error');
@@ -307,19 +338,21 @@ export const LiveExamPage = () => {
         }
 
         let initialTimeLeft = e.durationMinutes * 60;
-        if (s.expiresAt) {
+        if (typeof s.remainingSeconds === 'number') {
+          initialTimeLeft = Math.max(0, s.remainingSeconds);
+        } else if (s.expiresAt) {
           const endMs = new Date(s.expiresAt).getTime();
-          const nowMs = Date.now();
+          const nowMs = getServerNow();
           initialTimeLeft = Math.max(0, Math.floor((endMs - nowMs) / 1000));
         } else {
           const effectiveEndTime = s.rescheduledEndTime || e.endTime;
           if (effectiveEndTime) {
             const endMs = new Date(effectiveEndTime).getTime();
-            const nowMs = Date.now();
+            const nowMs = getServerNow();
             initialTimeLeft = Math.max(0, Math.floor((endMs - nowMs) / 1000));
           } else if (s.startTime) {
             const endMs = new Date(s.startTime).getTime() + (e.durationMinutes * 60 * 1000);
-            const nowMs = Date.now();
+            const nowMs = getServerNow();
             initialTimeLeft = Math.max(0, Math.floor((endMs - nowMs) / 1000));
           }
         }
@@ -349,6 +382,10 @@ export const LiveExamPage = () => {
 
         socket.on('exam_status_changed', (data) => {
           if (String(data.examId) === String(examId) && (data.status === 'ended' || data.status === 'draft')) {
+            const resEnd = submissionRef.current?.rescheduledEndTime;
+            if (data.status === 'ended' && resEnd && getServerNow() < new Date(resEnd).getTime()) {
+              return;
+            }
             showToast(`The proctor has ended this exam.`, 'error');
             doSubmit(true, 'Exam ended by instructor');
           }
@@ -697,11 +734,12 @@ export const LiveExamPage = () => {
     ? restrictionMinutes * 60
     : 0;
 
-  // Resolve start time safely protecting against server timezone drift
+  // Resolve start time using calibrated server clock
+  const serverNowMs = getServerNow();
   const subStartTimeMs = submission?.createdAt 
-    ? Math.min(new Date(submission.createdAt).getTime(), Date.now()) 
-    : Date.now();
-  const actualElapsedSeconds = Math.max(0, Math.floor((Date.now() - subStartTimeMs) / 1000));
+    ? Math.min(new Date(submission.createdAt).getTime(), serverNowMs) 
+    : serverNowMs;
+  const actualElapsedSeconds = Math.max(0, Math.floor((serverNowMs - subStartTimeMs) / 1000));
   const remainingLockSec = Math.max(0, effectiveRestrictionSec - actualElapsedSeconds);
   const isSubmissionAllowed = remainingLockSec === 0;
   const lockedMinutesLeft = Math.ceil(remainingLockSec / 60);

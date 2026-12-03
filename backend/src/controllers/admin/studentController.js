@@ -82,18 +82,6 @@ export const resetPassword = async (req, res) => {
   }
 };
 
-export const deleteStudent = async (req, res) => {
-  try {
-    if (!req.user.departmentId) {
-      return res.status(403).json({ success: false, message: 'Admin does not belong to any department' });
-    }
-    const result = await studentService.deleteStudent(req.params.id, req.user.departmentId, req.user.id);
-    res.status(200).json(result);
-  } catch (error) {
-    res.status(400).json({ success: false, message: error.message });
-  }
-};
-
 export const hardDeleteStudent = async (req, res) => {
   try {
     if (!req.user.departmentId) {

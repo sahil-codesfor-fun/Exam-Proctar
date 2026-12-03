@@ -68,11 +68,14 @@ export const logViolation = async (req, res) => {
         return res.json({
           success: true, 
           data: violation,
+          count,
           restricted: true,
           autoSubmit: exam.settings?.autoSubmit !== false,
           message: `Exam automatically submitted due to excessive violations (${count}/${maxViolations}).`,
         });
       }
+
+      return res.json({ success: true, data: violation, count, restricted: false });
     }
 
     res.json({ success: true, data: violation, restricted: false });
@@ -101,17 +104,28 @@ export const getExamViolations = async (req, res) => {
 
 export const getMyViolations = async (req, res) => {
   try {
-    const violations = await prisma.violation.findMany({
-      where: { 
-        examId: req.params.examId, 
-        studentId: req.user.id 
-      },
-      take: 100,
-      orderBy: { timestamp: 'desc' }
-    });
+    const activeSub = await withDbRetry(() =>
+      prisma.submission.findFirst({
+        where: { examId: req.params.examId, studentId: req.user.id },
+        orderBy: { createdAt: 'desc' },
+        select: { createdAt: true, violationCount: true }
+      })
+    );
+
+    const violations = await withDbRetry(() =>
+      prisma.violation.findMany({
+        where: { 
+          examId: req.params.examId, 
+          studentId: req.user.id,
+          ...(activeSub?.createdAt ? { timestamp: { gte: activeSub.createdAt } } : {})
+        },
+        take: 100,
+        orderBy: { timestamp: 'desc' }
+      })
+    );
     
     const formattedViolations = violations.map(v => ({ ...v, _id: v.id }));
-    res.json({ success: true, data: formattedViolations });
+    res.json({ success: true, data: formattedViolations, count: Math.max(violations.length, activeSub?.violationCount || 0) });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

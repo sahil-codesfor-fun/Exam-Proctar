@@ -111,21 +111,6 @@ class StudentService {
     return { success: true, data: { tempPassword } };
   }
 
-  async deleteStudent(studentId, adminId) {
-    await studentRepository.updateStudent(studentId, { status: 'ARCHIVED', isActive: false });
-    await AuditService.log({
-      userId: adminId,
-      action: 'DELETED_STUDENT',
-      entity: 'User',
-      entityId: studentId,
-      details: `Soft deleted student ID ${studentId}`
-    });
-
-    await cacheService.invalidateUserCaches();
-
-    return { success: true, message: 'Student archived successfully' };
-  }
-
   async hardDeleteStudent(studentId, adminId) {
     await studentRepository.hardDeleteStudent(studentId);
     await AuditService.log({

@@ -84,6 +84,9 @@ export const startSubmission = async (req, res) => {
     const isAutoStarted = exam.status === 'published' && exam.schedule?.startDate && new Date(exam.schedule.startDate) <= now;
     
     if (!hasRescheduledAccess) {
+      if (exam.status === 'ended' || (exam.schedule?.endDate && now > new Date(exam.schedule.endDate))) {
+        return res.status(400).json({ success: false, message: 'Exam window has ended.' });
+      }
       if (exam.status !== 'active' && !isAutoStarted) return res.status(400).json({ success: false, message: 'Exam is not active yet.' });
     }
     
@@ -195,14 +198,19 @@ export const startSubmission = async (req, res) => {
       calculatedDeadlineMs = Math.min(calculatedDeadlineMs, new Date(exam.schedule.endDate).getTime());
     }
     const expiresAt = new Date(calculatedDeadlineMs).toISOString();
+    const serverNowMs = Date.now();
+    const remainingSeconds = Math.max(0, Math.floor((calculatedDeadlineMs - serverNowMs) / 1000));
 
     res.json({ 
       success: true, 
       resumed, 
+      serverTime: new Date(serverNowMs).toISOString(),
       data: { 
         ...sub, 
         _id: sub.id, 
         expiresAt,
+        remainingSeconds,
+        serverTime: new Date(serverNowMs).toISOString(),
         rescheduledEndTime: hasRescheduledAccess ? rescheduleTicket.rescheduledEndTime : null 
       } 
     });

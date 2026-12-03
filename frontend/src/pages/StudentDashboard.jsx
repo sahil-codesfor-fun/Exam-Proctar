@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import api from '../services/api';
+import api, { getServerNow } from '../services/api';
 import { LayoutGrid, Code, User as UserIcon, LogOut, Terminal, BookOpen, Menu, X, Shield } from 'lucide-react';
 
 export const StudentDashboard = () => {
@@ -13,11 +13,11 @@ export const StudentDashboard = () => {
   const [submissions, setSubmissions] = useState([]);
   const [loading, setLoading] = useState(true);
   
-  const [nowTime, setNowTime] = useState(Date.now());
+  const [nowTime, setNowTime] = useState(getServerNow());
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   useEffect(() => {
-    const ticker = setInterval(() => setNowTime(Date.now()), 1000);
+    const ticker = setInterval(() => setNowTime(getServerNow()), 1000);
     return () => clearInterval(ticker);
   }, []);
 

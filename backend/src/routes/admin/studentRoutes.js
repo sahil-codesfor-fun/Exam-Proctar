@@ -12,8 +12,7 @@ router.route('/')
 
 router.route('/:id')
   .get(studentController.getStudentDetails)
-  .put(studentController.updateStudent)
-  .delete(studentController.deleteStudent);
+  .put(studentController.updateStudent);
 
 router.delete('/:id/hard', studentController.hardDeleteStudent);
 

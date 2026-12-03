@@ -1,6 +1,8 @@
 import cron from 'node-cron';
-import prisma from '../config/prisma.js';
+import prisma, { withDbRetry } from '../config/prisma.js';
 import { processPiggybackSync } from './piggybackWorker.js';
+import { redisClient, isRedisConnected } from '../config/redis.js';
+import { getIO } from '../sockets/proctorSocket.js';
 
 /**
  * In-Memory Platform Sync Queue
@@ -76,6 +78,50 @@ export const initMasterCron = () => {
       console.log('✅ Master Cron successfully enqueued all jobs.');
     } catch (error) {
       console.error('❌ Master Cron failed:', error);
+    }
+  });
+
+  // Auto-End Expired Exams: runs every minute, shifts exams to 'ended' 1 minute after endDate
+  // Late Judge0 / compiler grading for already-submitted exams continues unaffected.
+  cron.schedule('* * * * *', async () => {
+    try {
+      const cutoff = new Date(Date.now() - 60000);
+      const expiredExams = await withDbRetry(() =>
+        prisma.exam.findMany({
+          where: {
+            status: { in: ['published', 'active'] },
+            schedule: {
+              endDate: { lte: cutoff }
+            }
+          },
+          select: { id: true, title: true }
+        })
+      );
+
+      if (!expiredExams || expiredExams.length === 0) return;
+
+      const expiredIds = expiredExams.map(e => e.id);
+      await withDbRetry(() =>
+        prisma.exam.updateMany({
+          where: { id: { in: expiredIds } },
+          data: { status: 'ended' }
+        })
+      );
+
+      if (isRedisConnected) {
+        await redisClient.deletePattern('exam*');
+      }
+
+      try {
+        const io = getIO();
+        expiredIds.forEach(examId => {
+          io.emit('exam_status_changed', { examId, status: 'ended' });
+        });
+      } catch (_) {}
+
+      console.log(`⏰ Auto-ended ${expiredIds.length} expired exam(s):`, expiredIds.join(', '));
+    } catch (error) {
+      console.error('❌ Auto-End Exam Cron failed:', error.message);
     }
   });
 };

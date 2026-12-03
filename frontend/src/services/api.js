@@ -24,6 +24,19 @@ const api = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
+// ── Server Clock Offset Sync ─────────────────────────────────────────────────
+let serverClockOffsetMs = 0;
+
+export const syncServerTime = (serverTimeInput) => {
+  if (!serverTimeInput) return;
+  const serverMs = new Date(serverTimeInput).getTime();
+  if (!isNaN(serverMs)) {
+    serverClockOffsetMs = serverMs - Date.now();
+  }
+};
+
+export const getServerNow = () => Date.now() + serverClockOffsetMs;
+
 // ── In-Memory Request Cache & In-Flight Promise Deduplication ────────────────
 const memoryCache = new Map();
 const inFlightRequests = new Map();
@@ -94,7 +107,11 @@ api.get = function (url, config = {}) {
 };
 
 api.interceptors.response.use(
-  res => res,
+  res => {
+    const serverTime = res.data?.serverTime || res.data?.data?.serverTime || res.headers?.date;
+    if (serverTime) syncServerTime(serverTime);
+    return res;
+  },
   err => {
     if (err.response?.status === 401) {
       if (err.response?.data?.code === 'SESSION_REPLACED') {

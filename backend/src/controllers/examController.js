@@ -86,7 +86,7 @@ export const getExams = async (req, res) => {
     const cacheKey = `exams:user:${req.user.id}:role:${req.user.role}`;
     if (isRedisConnected) {
       const cached = await redisClient.get(cacheKey);
-      if (cached) return res.json({ success: true, data: JSON.parse(cached) });
+      if (cached) return res.json({ success: true, data: JSON.parse(cached), serverTime: new Date().toISOString() });
     }
 
     let filter = {};
@@ -193,7 +193,7 @@ export const getExams = async (req, res) => {
       await redisClient.setEx(cacheKey, 300, JSON.stringify(formattedExams));
     }
 
-    res.json({ success: true, data: formattedExams });
+    res.json({ success: true, data: formattedExams, serverTime: new Date().toISOString() });
   } catch (err) {
     console.error("Get Exams Error:", err);
     res.status(500).json({ success: false, message: err.message });
@@ -205,7 +205,7 @@ export const getExam = async (req, res) => {
     const cacheKey = `exam:${req.params.id}:user:${req.user.id}:role:${req.user.role}`;
     if (isRedisConnected) {
       const cached = await redisClient.get(cacheKey);
-      if (cached) return res.json({ success: true, data: JSON.parse(cached) });
+      if (cached) return res.json({ success: true, data: JSON.parse(cached), serverTime: new Date().toISOString() });
     }
 
     const isStudent = req.user.role === 'student';
@@ -315,7 +315,7 @@ export const getExam = async (req, res) => {
       await redisClient.setEx(cacheKey, 300, JSON.stringify(examCopy));
     }
 
-    res.json({ success: true, data: examCopy });
+    res.json({ success: true, data: examCopy, serverTime: new Date().toISOString() });
   } catch (err) {
     console.error("Get Exam Error:", err);
     res.status(500).json({ success: false, message: err.message });
@@ -488,8 +488,9 @@ export const getExamLiveStatus = async (req, res) => {
     if (!exam) return res.status(404).json({ success: false, message: 'Exam not found' });
 
     let submissionStatus = null;
+    let effectiveExamStatus = exam.status;
     if (req.user.role === 'student') {
-      const [studentData, sub] = await Promise.all([
+      const [studentData, sub, rescheduleTicket] = await Promise.all([
         prisma.user.findUnique({
           where: { id: req.user.id },
           select: { studentId: true, course: true, section: true }
@@ -498,9 +499,20 @@ export const getExamLiveStatus = async (req, res) => {
           where: { examId: exam.id, studentId: req.user.id },
           orderBy: { createdAt: 'desc' },
           select: { status: true }
+        }),
+        prisma.missedExamTicket.findFirst({
+          where: { examId: exam.id, studentId: req.user.id, isRescheduled: true, status: 'approved' },
+          orderBy: { createdAt: 'desc' },
+          select: { rescheduledStartTime: true, rescheduledEndTime: true }
         })
       ]);
       submissionStatus = sub?.status || null;
+      if (rescheduleTicket?.rescheduledStartTime && rescheduleTicket?.rescheduledEndTime) {
+        const now = new Date();
+        if (now >= new Date(rescheduleTicket.rescheduledStartTime) && now <= new Date(rescheduleTicket.rescheduledEndTime)) {
+          effectiveExamStatus = 'active';
+        }
+      }
 
       if (!isCourseAllowed(exam.course, studentData?.course)) {
         return res.status(403).json({ success: false, message: `Access Denied: This exam is only scheduled for ${exam.course || 'another course'}.` });
@@ -510,7 +522,7 @@ export const getExamLiveStatus = async (req, res) => {
         return res.status(403).json({ success: false, message: `Access Denied: This exam is only scheduled for Section ${exam.targetSection}. Your registered section is ${studentData?.section || 'unassigned'}.` });
       }
     }
-    res.json({ success: true, data: { status: exam.status, submissionStatus } });
+    res.json({ success: true, data: { status: effectiveExamStatus, submissionStatus, serverTime: new Date().toISOString() } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

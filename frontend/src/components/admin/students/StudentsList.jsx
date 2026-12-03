@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import api from '../../../services/api';
 import { useAuth } from '../../../contexts/AuthContext';
-import { Search, Key, Trash2, Power, X, User as UserIcon, Activity, Clock, ShieldCheck, Mail, Phone, Calendar, Monitor, Globe, HardDrive, Archive, GraduationCap, BookOpen, CheckCircle2, AlertCircle, AlertTriangle } from 'lucide-react';
+import { Search, Key, Trash2, Power, X, User as UserIcon, Activity, Clock, ShieldCheck, Mail, Phone, Calendar, Monitor, Globe, HardDrive, GraduationCap, BookOpen, CheckCircle2, AlertCircle, AlertTriangle } from 'lucide-react';
 
 const StudentsList = ({ apiEndpoint }) => {
   const { user } = useAuth();
@@ -80,18 +80,6 @@ const StudentsList = ({ apiEndpoint }) => {
         showToast('Password reset successful', 'success');
       } catch (err) {
         showToast('Failed to reset password', 'error');
-      }
-    });
-  };
-
-  const handleArchive = (id) => {
-    showConfirm("Are you sure you want to archive this student account? They will lose access and be hidden from the active list.", async () => {
-      try {
-        await api.delete(`${apiEndpoint}/${id}`);
-        fetchStudents();
-        showToast('Student archived successfully.', 'success');
-      } catch (err) {
-        showToast('Failed to archive student', 'error');
       }
     });
   };
@@ -269,10 +257,6 @@ const StudentsList = ({ apiEndpoint }) => {
                       <button onClick={() => triggerPasswordReset(s.id)} title="Reset Password"
                         className="p-2 rounded-lg border border-blue-100 text-blue-600 hover:bg-blue-50 transition-all">
                         <Key className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => handleArchive(s.id)} title="Archive Student"
-                        className="p-2 rounded-lg border border-orange-100 text-orange-600 hover:bg-orange-50 transition-all">
-                        <Archive className="w-4 h-4" />
                       </button>
                       <button onClick={() => handleHardDelete(s.id)} title="Permanently Delete Student"
                         className="p-2 rounded-lg border border-red-100 text-red-600 hover:bg-red-50 transition-all">

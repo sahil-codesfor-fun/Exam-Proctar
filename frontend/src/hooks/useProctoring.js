@@ -4,14 +4,39 @@ import { getSocket } from '../services/socket';
 
 const CRITICAL_TYPES = new Set(['devtools', 'programmatic_injection', 'unauthorized_extension']);
 
-export default function useProctoring({ examId, enabled = false, maxViolations = 3, onRestricted, onAutoSubmit }) {
+export default function useProctoring({ examId, enabled = false, maxViolations = 3, initialViolationCount = 0, onRestricted, onAutoSubmit }) {
   const [violations, setViolations] = useState([]);
-  const [violationCount, setViolationCount] = useState(0);
+  const [violationCount, setViolationCount] = useState(initialViolationCount);
   const [restricted, setRestricted] = useState(false);
-  const countRef = useRef(0);
+  const countRef = useRef(initialViolationCount);
   const lastKeypressTimeRef = useRef(0);
   const rapidKeystrokeCountRef = useRef(0);
   const lastViolationTimeMap = useRef(new Map());
+
+  // Hydrate violation count & log from server on mount/refresh
+  useEffect(() => {
+    if (initialViolationCount > countRef.current) {
+      countRef.current = initialViolationCount;
+      setViolationCount(initialViolationCount);
+    }
+  }, [initialViolationCount]);
+
+  useEffect(() => {
+    if (!examId) return;
+    api.get(`/violations/my/${examId}`, { cache: false })
+      .then(res => {
+        const list = res.data?.data || [];
+        const serverCount = res.data?.count ?? list.length;
+        if (list.length > 0) {
+          setViolations([...list].reverse());
+        }
+        if (serverCount > countRef.current) {
+          countRef.current = serverCount;
+          setViolationCount(serverCount);
+        }
+      })
+      .catch(() => {});
+  }, [examId]);
 
   // 300ms Micro-Batching Buffer
   const batchQueueRef = useRef([]);
@@ -75,11 +100,32 @@ export default function useProctoring({ examId, enabled = false, maxViolations =
     }
 
     try {
-      const res = await api.post('/violations', { examId, type, severity, details });
-      if (res.data?.restricted) {
+      let data;
+      if (type === 'fullscreen_exit' || type === 'page_reload') {
+        const token = localStorage.getItem('token');
+        const baseUrl = (api.defaults.baseURL || '/api').replace(/\/+$/, '');
+        const resp = await fetch(`${baseUrl}/violations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({ examId, type, severity, details }),
+          keepalive: true
+        });
+        data = await resp.json();
+      } else {
+        const res = await api.post('/violations', { examId, type, severity, details });
+        data = res.data;
+      }
+      if (typeof data?.count === 'number' && data.count > countRef.current) {
+        countRef.current = data.count;
+        setViolationCount(data.count);
+      }
+      if (data?.restricted) {
         setRestricted(true);
         flushBatch();
-        if (onRestricted) onRestricted(res.data.message);
+        if (onRestricted) onRestricted(data.message);
         if (onAutoSubmit) onAutoSubmit('Max violations exceeded');
       }
     } catch (e) {
